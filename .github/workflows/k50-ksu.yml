@@ -1,0 +1,172 @@
+name: Build K50 KernelSU (KernelSU-Next legacy)
+
+# Redmi K50 (rubens / MT6895) + MIUI 13.0.13 (V13.0.13.0.SLNCNXM)
+# 5.10.66 内核 + KernelSU-Next legacy 分支（非 GKI），替换原厂 boot.img 的 kernel。
+#
+# 基线：MOXI006/k50-kernel-build（同一台 13.0.13 上实际跑通的管线）
+# 本版改动：
+#   1. 不开 Droidspaces 的 SYSVIPC/POSIX_MQUEUE 等 → 不改 kABI，KSU 只用 kprobe
+#      （kABI 天然与 vendor 模块对上，不需要 001/002 补丁）
+#   2. KernelSU-Next 走 legacy 分支（非 GKI 版），setup.sh 注入 drivers/kernelsu
+#   3. 开 CONFIG_KSU=y；其余保持原厂 config 不变
+#   4. 保留：vermagic 逐字节对齐原厂、LTO 改 THIN（FULL 会 OOM）、关 TRIM_UNUSED_KSYMS
+#
+# 依赖文件（fork MOXI006/k50-kernel-build 后天然就有）：
+#   config/stock_defconfig   ← 原厂 /proc/config.gz 导出的 6701 行 config
+#   boot/stock-boot.img      ← 原厂 boot.img（打包模板 + 回退）
+#   scripts/repack_boot.py   ← 只换 kernel 的打包脚本
+#
+# 产出：artifacts/boot-k50-ksu.img → fastboot flash boot_a
+
+on:
+  workflow_dispatch:
+
+env:
+  # 空串：防 setlocalversion 追加 "+"（会让所有 vendor 模块拒载）
+  LOCALVERSION: ""
+  KERNEL_TARBALL: https://codeload.github.com/MiCode/Xiaomi_Kernel_OpenSource/tar.gz/refs/heads/rubens-s-oss
+  CLANG_REPO: https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
+  WANT_RELEASE: 5.10.66-android12-9-00001-gd262b276948e-ab8291727
+  KSU_SETUP: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh
+
+jobs:
+  build:
+    # ubuntu-22.04，不是 24.04：AOSP clang 预编译需要 libtinfo5，24.04 没有
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bc bison flex libssl-dev libelf-dev build-essential \
+            device-tree-compiler cpio rsync zstd xxd \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi python-is-python3
+          sudo apt-get install -y -qq libtinfo5 libncurses5 || \
+            echo "::warning::libtinfo5 not available, clang may fail to start"
+
+      - name: Fetch kernel source
+        run: |
+          curl -sSL --retry 3 --max-time 900 -o kernel.tar.gz "$KERNEL_TARBALL"
+          mkdir -p kernel
+          tar -xzf kernel.tar.gz -C kernel --strip-components=1
+          rm kernel.tar.gz
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' kernel/Makefile
+
+      - name: Fetch AOSP clang
+        run: |
+          git clone --depth=1 --quiet "$CLANG_REPO" clang
+          rm -rf clang/.git
+          ./clang/bin/clang --version | head -3
+
+      - name: Integrate KernelSU-Next (legacy / non-GKI)
+        run: |
+          set -o pipefail
+          cd kernel
+          curl -LSs "$KSU_SETUP" | bash -s legacy
+          # setup.sh 会在 drivers/ 下建 kernelsu 软链，并改 drivers/Makefile 与 drivers/Kconfig
+          ls -ld drivers/kernelsu
+          grep -n kernelsu drivers/Makefile drivers/Kconfig
+
+      - name: Configure
+        run: |
+          set -o pipefail
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          cp ../config/stock_defconfig arch/arm64/configs/k50_stock_defconfig
+          make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+               CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+               k50_stock_defconfig 2>&1 | tail -4
+
+          # 版本串硬写 + 关掉会让 vendor 模块拒载的开关；开 KSU
+          ./scripts/config --file out/.config \
+            --set-str LOCALVERSION "-android12-9-00001-gd262b276948e-ab8291727" \
+            -d LOCALVERSION_AUTO \
+            -d MODULE_SCMVERSION \
+            -d TRIM_UNUSED_KSYMS \
+            -d MTK_PRINTK_UART_CONSOLE \
+            -e LTO_CLANG_THIN \
+            -d LTO_CLANG_FULL \
+            -e KSU
+
+          make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+               CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+               olddefconfig 2>&1 | tail -4
+          : > .scmversion
+          grep -E '^CONFIG_KSU=|^CONFIG_LOCALVERSION=|^# CONFIG_LOCALVERSION_AUTO' out/.config
+
+      - name: Verify configuration
+        run: |
+          cd kernel
+          fail=0
+          grep -q '^CONFIG_KSU=y' out/.config || { echo '::error::CONFIG_KSU missing'; fail=1; }
+          grep -q '^CONFIG_KPROBES=y' out/.config || { echo '::error::KPROBES missing'; fail=1; }
+          grep -q '^# CONFIG_TRIM_UNUSED_KSYMS is not set' out/.config || { echo '::error::TRIM_UNUSED_KSYMS still on'; fail=1; }
+          grep -q '^# CONFIG_LOCALVERSION_AUTO is not set' out/.config || { echo '::error::LOCALVERSION_AUTO on'; fail=1; }
+          LV=$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' out/.config)
+          [ "5.10.66$LV" = "$WANT_RELEASE" ] || { echo "::error::LOCALVERSION wrong: 5.10.66$LV"; fail=1; }
+          [ -f .scmversion ] && [ ! -s .scmversion ] || { echo '::error::.scmversion issue'; fail=1; }
+          [ "$fail" = "0" ] || exit 1
+          echo "config OK"
+
+      - name: Add swap
+        run: |
+          # LTO 链接对内存要求高，runner 16GB 可能 OOM → 加 16G swap
+          SWAP=/mnt/kernel-swap
+          sudo swapoff "$SWAP" 2>/dev/null || true
+          sudo rm -f "$SWAP"
+          sudo fallocate -l 16G "$SWAP" || sudo dd if=/dev/zero of="$SWAP" bs=1M count=16384 status=none
+          sudo chmod 600 "$SWAP"
+          sudo mkswap "$SWAP" >/dev/null
+          sudo swapon "$SWAP"
+          free -g
+
+      - name: Build Image.gz
+        run: |
+          set -o pipefail
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 \
+               CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+               -j"$(nproc)" Image.gz 2>&1 | tee build.log
+          ls -l out/arch/arm64/boot/Image.gz
+
+      - name: Verify vermagic + KSU symbols
+        run: |
+          cd kernel
+          EXPECTED="$WANT_RELEASE SMP preempt mod_unload modversions aarch64"
+          strings out/arch/arm64/boot/Image | grep -F "$WANT_RELEASE" | sort -u | head -3
+          if strings out/arch/arm64/boot/Image | grep -Fq "$EXPECTED"; then
+            echo "  OK      vermagic 逐字节等于原厂"
+          else
+            echo "::error::vermagic mismatch"; exit 1
+          fi
+          if strings out/arch/arm64/boot/Image | grep -qiE 'kernelsu|ksu_'; then
+            echo "  OK      KernelSU 已编进内核"
+          else
+            echo "::error::KernelSU not found in Image"; exit 1
+          fi
+
+      - name: Repack boot.img
+        run: |
+          mkdir -p artifacts
+          python3 scripts/repack_boot.py \
+            boot/stock-boot.img \
+            kernel/out/arch/arm64/boot/Image.gz \
+            artifacts/boot-k50-ksu.img
+          cp boot/stock-boot.img artifacts/stock-boot.img
+          cp kernel/out/.config artifacts/config-built.txt
+          cp kernel/build.log artifacts/build.log || true
+          ls -lh artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: k50-ksu-boot
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14

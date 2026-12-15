@@ -1,13 +1,13 @@
-name: Build K50 KernelSU (KernelSU-Next legacy)
+name: Build K50 KernelSU (v0.9.5, non-GKI)
 
 # Redmi K50 (rubens / MT6895) + MIUI 13.0.13 (V13.0.13.0.SLNCNXM)
-# 5.10.66 内核 + KernelSU-Next legacy 分支（非 GKI），替换原厂 boot.img 的 kernel。
+# 5.10.66 内核 + 官方 KernelSU v0.9.5（最后一个支持非 GKI 的版本），替换原厂 boot.img 的 kernel。
 #
 # 基线：MOXI006/k50-kernel-build（同一台 13.0.13 上实际跑通的管线）
 # 本版改动：
 #   1. 不开 Droidspaces 的 SYSVIPC/POSIX_MQUEUE 等 → 不改 kABI，KSU 只用 kprobe
 #      （kABI 天然与 vendor 模块对上，不需要 001/002 补丁）
-#   2. KernelSU-Next 走 legacy 分支（非 GKI 版），setup.sh 注入 drivers/kernelsu
+#   2. 官方 KernelSU v0.9.5 源码集成，setup.sh 注入 drivers/kernelsu
 #   3. 开 CONFIG_KSU=y；其余保持原厂 config 不变
 #   4. 保留：vermagic 逐字节对齐原厂、LTO 改 THIN（FULL 会 OOM）、关 TRIM_UNUSED_KSYMS
 #
@@ -27,7 +27,7 @@ env:
   KERNEL_TARBALL: https://codeload.github.com/MiCode/Xiaomi_Kernel_OpenSource/tar.gz/refs/heads/rubens-s-oss
   CLANG_REPO: https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
   WANT_RELEASE: 5.10.66-android12-9-00001-gd262b276948e-ab8291727
-  KSU_SETUP: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh
+  KSU_SETUP: https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh
 
 jobs:
   build:
@@ -63,11 +63,11 @@ jobs:
           rm -rf clang/.git
           ./clang/bin/clang --version | head -3
 
-      - name: Integrate KernelSU-Next (legacy / non-GKI)
+      - name: Integrate KernelSU v0.9.5 (non-GKI)
         run: |
           set -o pipefail
           cd kernel
-          curl -LSs "$KSU_SETUP" | bash -s legacy
+          curl -LSs "$KSU_SETUP" | bash -s v0.9.5
           # setup.sh 会在 drivers/ 下建 kernelsu 软链，并改 drivers/Makefile 与 drivers/Kconfig
           ls -ld drivers/kernelsu
           grep -n kernelsu drivers/Makefile drivers/Kconfig
